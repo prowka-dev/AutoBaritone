@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "autobaritone",
+  "version": "0.1.0",
+  "name": "AutoBaritone",
+  "description": "Deposits chosen items into nearby non-full chests when the inventory is full and runs configurable commands.",
+  "authors": [
+    "prowka-dev"
+  ],
+  "contact": {
+    "sources": "https://github.com/prowka-dev/CheatMineAddon"
+  },
+  "icon": "assets/autobaritone/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "meteor": [
+      "com.prowka.cheatmine.AutoBaritoneAddon"
+    ]
+  },
+  "custom": {
+    "meteor-client:color": "80,180,255",
+    "modmenu": {
+      "parent": {
+        "id": "meteor-client"
+      }
+    }
+  },
+  "depends": {
+    "java": ">=21",
+    "minecraft": ["1.21.11"],
+    "meteor-client": "*"
+  }
+}
