@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
   "id": "autobaritone",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "name": "AutoBaritone",
-  "description": "Deposits chosen items into nearby non-full chests when the inventory is full and runs configurable commands.",
+  "description": "Deposits the whole inventory into the standard 18-double storage around /home when the inventory is full and runs configurable commands.",
   "authors": [
     "prowka-dev"
   ],
   "contact": {
-    "sources": "https://github.com/prowka-dev/CheatMineAddon"
+    "sources": "https://github.com/prowka-dev/AutoBaritone"
   },
   "icon": "assets/autobaritone/icon.png",
   "environment": "client",

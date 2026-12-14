@@ -23,11 +23,14 @@ import java.util.*;
  * AutoLog disconnects once, so it never needs anti-spam protection. AutoRTP keeps
  * running, therefore every trigger is edge-latched: it fires when a threat first
  * appears, stays quiet while the same threat is still there, and only retries
- * after "cooldown" seconds (in case the command did not work on the server).
+ * after a fixed 10 seconds (in case the command did not work on the server).
  * New threats always fire immediately (global minimum: 1 second between commands).
+ * The local player is always excluded from both player and entity checks.
  */
 public class AutoRtpModule extends Module {
     private static final int MIN_SEND_INTERVAL_TICKS = 20; // never send more often than 1/s
+    private static final int RETRY_COOLDOWN_SECONDS = 10;  // fixed retry for a failed command
+    private static final int RETRY_COOLDOWN_TICKS = RETRY_COOLDOWN_SECONDS * 20;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
     private final SettingGroup sgPlayers = settings.createGroup("Players");
@@ -43,15 +46,6 @@ public class AutoRtpModule extends Module {
         .description("Команда для триггеров Players и Entities. Слэш необязателен: /rtp и rtp — одно и то же. Строка с # (например #stop) уйдёт как Baritone-команда в чат.")
         .defaultValue("/rtp")
         .wide()
-        .build()
-    );
-
-    private final Setting<Integer> cooldown = sgGeneral.add(new IntSetting.Builder()
-        .name("cooldown")
-        .description("Секунды, через которые та же самая ситуация повторит команду (если /rtp не сработала). Новые угрозы срабатывают сразу, минимум 1 секунда между любыми командами.")
-        .defaultValue(10)
-        .range(0, 120)
-        .sliderRange(0, 120)
         .build()
     );
 
@@ -146,19 +140,9 @@ public class AutoRtpModule extends Module {
 
     private final Setting<Boolean> useTotalCount = sgEntities.add(new BoolSetting.Builder()
         .name("use-total-count")
-        .description("Считать суммарно всех выбранных мобов (combined-entity-threshold) или каждый тип по отдельности (individual-entity-threshold).")
+        .description("Считать суммарно всех выбранных мобов или каждый тип по отдельности (individual-entity-threshold). Любого одного моба достаточно для срабатывания.")
         .defaultValue(true)
         .visible(() -> detectMobs.get())
-        .build()
-    );
-
-    private final Setting<Integer> combinedEntityThreshold = sgEntities.add(new IntSetting.Builder()
-        .name("combined-entity-threshold")
-        .description("Минимальное суммарное количество выбранных мобов рядом для срабатывания. По умолчанию 1 — хватает любого одного.")
-        .defaultValue(1)
-        .min(1)
-        .sliderMax(32)
-        .visible(() -> detectMobs.get() && useTotalCount.get())
         .build()
     );
 
@@ -194,7 +178,7 @@ public class AutoRtpModule extends Module {
     private final Map<String, Long> warnThrottle = new HashMap<>();
 
     public AutoRtpModule() {
-        super(AutoBaritoneAddon.CATEGORY, "AutoRTP", "Runs /rtp (or your command) instead of disconnecting: when a player or selected mobs are nearby, or your health is low. AutoLog logic, extended with a cooldown latch.");
+        super(AutoBaritoneAddon.CATEGORY, "AutoRTP", "Runs /rtp (or your command) instead of disconnecting: when a player or selected mobs are nearby, or your health is low. AutoLog logic, extended with a fixed 10s retry latch.");
     }
 
     @Override
@@ -206,7 +190,7 @@ public class AutoRtpModule extends Module {
             + " hearts=" + hearts.get()
             + " detectMobs=" + detectMobs.get()
             + " mobRange=" + mobRange.get()
-            + " cooldown=" + cooldown.get() + "s"
+            + " cooldown=" + RETRY_COOLDOWN_SECONDS + "s (fixed)"
             + " toggleOff=" + toggleOff.get() + ".");
     }
 
@@ -297,7 +281,8 @@ public class AutoRtpModule extends Module {
 
         for (Entity entity : mc.level.entitiesForRendering()) {
             if (!(entity instanceof Player player)) continue;
-            if (player == mc.player || !player.isAlive() || player.isSpectator()) continue;
+            if (player == mc.player || player.getUUID().equals(mc.player.getUUID())) continue;
+            if (!player.isAlive() || player.isSpectator()) continue;
             if (!PlayerUtils.isWithin(player, playerRange.get())) continue;
             if (ignoreFriends.get() && Friends.get().isFriend(player)) continue;
 
@@ -345,7 +330,8 @@ public class AutoRtpModule extends Module {
         int total = 0;
 
         for (Entity entity : mc.level.entitiesForRendering()) {
-            if (entity == mc.player || !entity.isAlive()) continue;
+            if (entity == mc.player || entity.getUUID().equals(mc.player.getUUID())) continue;
+            if (!entity.isAlive()) continue;
             if (!PlayerUtils.isWithin(entity, mobRange.get())) continue;
 
             EntityType<?> type = entity.getType();
@@ -358,7 +344,7 @@ public class AutoRtpModule extends Module {
         boolean over;
         String detail;
         if (useTotalCount.get()) {
-            over = total >= combinedEntityThreshold.get();
+            over = total >= 1;
             detail = "Выбранных мобов рядом: " + total;
         } else {
             EntityType<?> hitType = null;
@@ -432,7 +418,7 @@ public class AutoRtpModule extends Module {
     }
 
     private int cooldownTicks() {
-        return Math.max(MIN_SEND_INTERVAL_TICKS, cooldown.get() * 20);
+        return RETRY_COOLDOWN_TICKS;
     }
 
     private String formatHearts(float value) {

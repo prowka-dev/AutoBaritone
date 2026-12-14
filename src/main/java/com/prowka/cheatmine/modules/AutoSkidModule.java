@@ -35,19 +35,21 @@ import java.util.*;
 
 /**
  * AFK deposit loop:
- *   Baritone mines -> inventory fills -> AutoSkid stops Baritone, walks to a
- *   chest if needed, dumps everything (never touching chests remembered as full)
- *   -> restarts Baritone.
+ *   Baritone mines -> inventory fills -> AutoSkid stops Baritone, teleports to
+ *   the storage, dumps everything into the fixed 18-double-chest storage
+ *   (never touching chests remembered as full) -> restarts Baritone.
+ *
+ * The storage is strictly the standard CheatMine room around /home: only double
+ * chests in a small box around the teleport point are accepted, and only if
+ * there are exactly 18 of them. No walking, no random chests.
  *
  * Hang protection (everything below is bounded by a tick/timeout):
  *  - "full" memory is never lost between cycles; cleared only on world leave/join
  *    or the "Clear Memory" toggle (dimensions keep separate memory buckets);
- *  - the storage map itself is kept in memory too, so walking back works even when
- *    the player mined far away from the chests;
+ *  - the storage map itself is kept in memory too;
  *  - sent commands are not spammed on retries (episode concept);
  *  - chest menu closing is rate-limited and has a hard timeout;
  *  - clicks that do not move any items are detected and the slot/chest is rotated/skipped;
- *  - a walk to a far chest has a hard timeout plus a "not moving" detector;
  *  - death / respawn resets the cycle but keeps the chest memory;
  *  - search failures use exponential backoff; a whole deposit episode has a hard time limit.
  */
@@ -55,10 +57,13 @@ public class AutoSkidModule extends Module {
     private static final int EPISODE_TIMEOUT_TICKS = 6000;   // 5 min for a single full inventory dump
     private static final int CLOSE_TIMEOUT_TICKS = 100;      // menu refuses to close -> give up for now
     private static final int OPEN_TIMEOUT_TICKS = 60;        // chest refuses to open
-    private static final int WALK_TIMEOUT_TICKS = 1200;      // 60 s to reach a far chest
-    private static final int WALK_STUCK_CHECKS = 4;          // 4 x 5 s without movement -> give up
-    private static final int MAX_WALK_FAILURES = 2;          // walk failures before a chest is blacklisted
-    private static final long MAP_REBUILD_MIN_MS = 30_000L;  // do not rescan an empty map more often
+    private static final int STORAGE_SCAN_HORIZONTAL = 4;    // scan box around /home (room is 5x3)
+    private static final int STORAGE_SCAN_VERTICAL = 4;      // room is 4 high
+    private static final int STORAGE_DOUBLES = 18;           // exactly 9 doubles per side
+    private static final int STORAGE_SEARCH_TICKS = 200;     // 10 s to let chunks load and find all 18
+    private static final long MAP_REBUILD_MIN_MS = 1_000L;   // retry an invalid map once per second
+    private static final int CLICK_DELAY_TICKS = 4;          // fixed pause between item moves
+    private static final int COOLDOWN_TICKS = 40;            // fixed pause after a successful dump
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -93,40 +98,6 @@ public class AutoSkidModule extends Module {
         .build()
     );
 
-    private final Setting<Integer> radius = sgGeneral.add(new IntSetting.Builder()
-        .name("radius")
-        .description("Storage map scan radius. All (double) chests in this radius are remembered as a map for the whole session; only chests within vanilla reach are opened. Full chests are remembered until you leave the game or press Clear Memory.")
-        .defaultValue(20)
-        .range(1, 32)
-        .sliderRange(1, 32)
-        .build()
-    );
-
-    private final Setting<Boolean> returnToChest = sgGeneral.add(new BoolSetting.Builder()
-        .name("return-to-chest")
-        .description("Если ни один сундук не в радиусе — идти к ближайшему сундуку из карты через Baritone #goto. Без этого AutoSkid будет просто ждать, пока вы сами подойдёте к сундуку.")
-        .defaultValue(true)
-        .build()
-    );
-
-    private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
-        .name("click-delay")
-        .description("Ticks between item moves.")
-        .defaultValue(4)
-        .range(1, 20)
-        .sliderRange(1, 20)
-        .build()
-    );
-
-    private final Setting<Integer> cooldown = sgGeneral.add(new IntSetting.Builder()
-        .name("cooldown")
-        .description("Ticks to wait before the next trigger can happen.")
-        .defaultValue(40)
-        .range(0, 200)
-        .sliderRange(0, 200)
-        .build()
-    );
-
     // This Meteor version has no ButtonSetting, so Clear Memory is a momentary
     // toggle: turn it ON in the module menu -> memory is cleared and it turns itself OFF.
     private final Setting<Boolean> clearMemory = sgGeneral.add(new BoolSetting.Builder()
@@ -139,7 +110,6 @@ public class AutoSkidModule extends Module {
     public enum State {
         IDLE,
         SEARCH,
-        WALK,
         WAIT_OPEN,
         CLOSE,
         MOVE,
@@ -161,11 +131,9 @@ public class AutoSkidModule extends Module {
      */
     private static final class DimensionMemory {
         final Set<BlockPos> fullChests = new HashSet<>();
-        final Set<BlockPos> badChests = new HashSet<>();
-        final Map<BlockPos, Integer> walkFailures = new HashMap<>();
         final List<BlockPos> chestMap = new ArrayList<>();
         boolean mapBuilt;
-        int mapRadius = -1;
+        boolean mapValid;
         long lastMapBuildMs;
     }
 
@@ -187,9 +155,6 @@ public class AutoSkidModule extends Module {
     private int slotScanStart;
     private int lastDepositTotal;
     private int clicksWithoutProgress;
-    private int walkTicks;
-    private int walkStuckChecks;
-    private Vec3 walkLastPos;
     private String pendingOptionalCommand;
     private int pendingOptionalTimer;
 
@@ -197,6 +162,11 @@ public class AutoSkidModule extends Module {
     private boolean episode;
     private int episodeTicks;
     private int failStreak;
+
+    // A failed/partial dump leaves the inventory no longer 36/36 full, so the
+    // normal "full inventory" trigger would never fire again while Baritone is
+    // already stopped. Remember the debt and keep retrying the dump.
+    private boolean depositPending;
 
     // After Command Before the server may teleport us (e.g. instant /home).
     // Searching right away would build the storage map at the mining spot,
@@ -215,7 +185,7 @@ public class AutoSkidModule extends Module {
     private long lastStateLogTick = -100;
 
     public AutoSkidModule() {
-        super(AutoBaritoneAddon.CATEGORY, "AutoSkid", "On a full inventory: run a command, find a nearby non-full chest, dump the whole inventory into it, run another command.");
+        super(AutoBaritoneAddon.CATEGORY, "AutoSkid", "On a full inventory: run a command, deposit into the standard 18-double storage around /home, run another command.");
     }
 
     @Override
@@ -228,7 +198,6 @@ public class AutoSkidModule extends Module {
 
     @Override
     public void onDeactivate() {
-        stopWalking();
         // Only close a menu we are actively using; do not yank the player's own chest screen.
         if (state != State.IDLE) closeChestQuiet();
         resetCycle();
@@ -260,7 +229,6 @@ public class AutoSkidModule extends Module {
         activeDimension = null;
         cycleSkipped.clear();
 
-        stopWalking();
         closeChestQuiet();
         resetCycle();
 
@@ -287,11 +255,14 @@ public class AutoSkidModule extends Module {
             if (activeDimension != null) {
                 AutoSkidLog.log("[i] Смена измерения — у каждого мира своя память сундуков, старая сохранена.");
             }
+            boolean wasEpisode = episode;
             mem = memories.computeIfAbsent(dimension, key -> new DimensionMemory());
             activeDimension = dimension;
-            stopWalking();
             closeChestQuiet();
             resetCycle();
+            // A dimension change in the middle of a dump must not leave the
+            // player standing with a half-full inventory and a stopped Baritone.
+            if (wasEpisode) depositPending = hasItemsToDeposit();
         }
 
         // Death / respawn must never leave the cycle half-done. Chest memory survives.
@@ -312,10 +283,16 @@ public class AutoSkidModule extends Module {
             if (++episodeTicks > EPISODE_TIMEOUT_TICKS) {
                 AutoSkidLog.log("[!] Цикл длится слишком долго — сбрасываю и начинаю заново. Осталось предметов: " + depositableTotal()
                     + ". state=" + state + " target=" + format(target) + " pos=" + posStr() + ".");
-                stopWalking();
                 closeChestQuiet();
+                // The dump may have finished right before the timeout: never
+                // leave Baritone stopped when there is nothing left to store.
+                if (!hasItemsToDeposit()) {
+                    finishSuccess();
+                    return;
+                }
                 endEpisode();
                 startBackoff(true);
+                depositPending = true;
                 return;
             }
         }
@@ -326,7 +303,6 @@ public class AutoSkidModule extends Module {
             }
             case IDLE -> tickIdle();
             case SEARCH -> searchAndOpen();
-            case WALK -> tickWalk();
             case WAIT_OPEN -> waitForChest();
             case CLOSE -> tickClose();
             case MOVE -> moveItems();
@@ -336,7 +312,6 @@ public class AutoSkidModule extends Module {
     private void handleDeath() {
         if (state == State.IDLE && !episode) return;
 
-        stopWalking();
         closeChestQuiet();
         endEpisode();
 
@@ -349,26 +324,41 @@ public class AutoSkidModule extends Module {
         pendingOptionalCommand = null;
         pendingOptionalTimer = 0;
         moveTicks = 0;
-        walkTicks = 0;
-        walkStuckChecks = 0;
         settlingAfterCommand = false;
         settleStartPos = null;
         settleTicks = 0;
+        // With keepInventory the dump may still be owed after respawn.
+        depositPending = hasItemsToDeposit();
 
         AutoSkidLog.log("[!] Смерть/возрождение — цикл сброшен, память сундуков сохранена.");
     }
 
     private void tickIdle() {
-        if (!isInventoryFull() || !hasItemsToDeposit()) {
+        if (!hasItemsToDeposit()) {
+            depositPending = false;
             endEpisode();
             return;
         }
+
+        // Normal trigger: 36/36 slots. A partial dump is a special case: we
+        // already stopped Baritone and must not wait for another full inventory.
+        if (!isInventoryFull() && !depositPending) {
+            endEpisode();
+            return;
+        }
+
         if (!isCommandAfterSkidSet()) {
             logThrottled("after-skid-empty",
                 "[!] Command After Skid пуст — AutoSkid не запускается. Заполните его (например #mine minecraft:netherrack).", 30_000L);
             return;
         }
         if (timer > 0) return;
+
+        if (depositPending && !isInventoryFull()) {
+            logThrottled("deposit-retry",
+                "[!] Выгрузка не закончена, в инвентаре осталось " + depositableTotal()
+                    + " предметов — продолжаю попытки (Baritone не перезапускаю, инвентарь не полон).", 60_000L);
+        }
 
         if (!episode) beginEpisode();
         startCycle();
@@ -390,6 +380,14 @@ public class AutoSkidModule extends Module {
         episode = true;
         episodeTicks = 0;
         failStreak = 0;
+        depositPending = false;
+
+        // Every /home trip rescans the storage around the new position. Full-chest
+        // memory is absolute and survives; only the map is rebuilt and revalidated.
+        mem.mapBuilt = false;
+        mem.mapValid = false;
+        mem.chestMap.clear();
+        mem.lastMapBuildMs = 0L;
 
         String before = commandBefore.get();
         settlingAfterCommand = before != null && !before.trim().isEmpty();
@@ -458,6 +456,7 @@ public class AutoSkidModule extends Module {
         }
         if (closeTicks > CLOSE_TIMEOUT_TICKS + 200) {
             AutoSkidLog.log("[!] Не удалось закрыть меню сундука — ухожу в ожидание.");
+            depositPending = hasItemsToDeposit();
             startBackoff(false);
         }
     }
@@ -474,7 +473,13 @@ public class AutoSkidModule extends Module {
             return;
         }
 
-        ensureMapBuilt();
+        // Strict rule: only the standard storage counts. A partial map (e.g. chunks
+        // not loaded yet or a chest replaced) is never used — we wait and rescan.
+        if (!ensureMapBuilt()) {
+            if (searchTicks++ < STORAGE_SEARCH_TICKS) return;
+            diagnoseAndFail(0);
+            return;
+        }
 
         List<BlockPos> candidates = new ArrayList<>(mem.chestMap);
         candidates.sort(Comparator.comparingDouble(this::distanceSqToChest));
@@ -482,16 +487,12 @@ public class AutoSkidModule extends Module {
         List<BlockPos> dead = new ArrayList<>();
         int reachable = 0;
         BlockPos chosen = null;
-        BlockPos nearestFar = null;
 
         for (BlockPos pos : candidates) {
-            if (mem.fullChests.contains(pos) || mem.badChests.contains(pos) || cycleSkipped.contains(pos)) continue;
+            if (mem.fullChests.contains(pos) || cycleSkipped.contains(pos)) continue;
 
             // Unloaded chunks report air: never treat that as "chest destroyed".
-            if (!mc.level.isLoaded(pos)) {
-                if (nearestFar == null) nearestFar = pos;
-                continue;
-            }
+            if (!mc.level.isLoaded(pos)) continue;
 
             BlockState blockState = mc.level.getBlockState(pos);
             if (!(blockState.getBlock() instanceof ChestBlock)) {
@@ -499,10 +500,7 @@ public class AutoSkidModule extends Module {
                 continue;
             }
 
-            if (!isReachable(pos)) {
-                if (nearestFar == null) nearestFar = pos;
-                continue;
-            }
+            if (!isReachable(pos)) continue;
             reachable++;
 
             Container inventory = getChestInventory(pos, blockState);
@@ -523,14 +521,29 @@ public class AutoSkidModule extends Module {
             }
         }
 
-        if (!dead.isEmpty()) mem.chestMap.removeAll(dead);
+        if (!dead.isEmpty()) {
+            mem.chestMap.removeAll(dead);
+            // The standard storage must stay exactly 18 doubles. A broken chest
+            // invalidates the map until a rescan proves 18 again.
+            if (mem.chestMap.size() != STORAGE_DOUBLES) {
+                mem.mapValid = false;
+                mem.mapBuilt = false;
+                mem.lastMapBuildMs = 0L;
+            }
+        }
+
+        if (!mem.mapValid || mem.chestMap.size() != STORAGE_DOUBLES) {
+            if (searchTicks++ < STORAGE_SEARCH_TICKS) return;
+            diagnoseAndFail(reachable);
+            return;
+        }
 
         if (chosen != null) {
             searchTicks = 0;
             target = chosen;
             DiagLog.log("[search] chosen=(" + format(chosen) + ") reachable=" + reachable
                 + " candidates=" + candidates.size() + " mapSize=" + mem.chestMap.size()
-                + " full=" + mem.fullChests.size() + " bad=" + mem.badChests.size()
+                + " full=" + mem.fullChests.size()
                 + " cycleSkipped=" + cycleSkipped.size() + " pos=" + posStr() + ".");
             AutoSkidLog.log("[x] Нашел! (" + format(target) + ")");
             openChest(chosen);
@@ -539,13 +552,7 @@ public class AutoSkidModule extends Module {
             return;
         }
 
-        if (nearestFar != null && returnToChest.get()) {
-            searchTicks = 0;
-            startWalk(nearestFar);
-            return;
-        }
-
-        if (searchTicks++ < 20) return;
+        if (searchTicks++ < STORAGE_SEARCH_TICKS) return;
         diagnoseAndFail(reachable);
     }
 
@@ -576,45 +583,69 @@ public class AutoSkidModule extends Module {
         return false;
     }
 
-    private void ensureMapBuilt() {
-        int r = radius.get();
-        long now = System.currentTimeMillis();
+    /**
+     * Builds the storage map strictly around the /home teleport point and accepts
+     * it only if it contains exactly 18 double chests (the standard CheatMine
+     * storage: 9 doubles per side, 3x3). Anything else is ignored.
+     */
+    private boolean ensureMapBuilt() {
+        if (mem.mapBuilt && mem.mapValid) return true;
 
-        if (mem.mapBuilt && mem.mapRadius == r) {
-            // Keep a non-empty map forever (walk-back). Re-scan only an empty map, rarely.
-            if (!mem.chestMap.isEmpty()) return;
-            if (now - mem.lastMapBuildMs < MAP_REBUILD_MIN_MS) return;
-        }
+        long now = System.currentTimeMillis();
+        if (mem.mapBuilt && now - mem.lastMapBuildMs < MAP_REBUILD_MIN_MS) return false;
 
         mem.mapBuilt = true;
-        mem.mapRadius = r;
         mem.lastMapBuildMs = now;
         mem.chestMap.clear();
 
         Set<BlockPos> seen = new HashSet<>();
         BlockPos origin = mc.player.blockPosition();
 
-        for (int dx = -r; dx <= r; dx++) {
-            for (int dy = -r; dy <= r; dy++) {
-                for (int dz = -r; dz <= r; dz++) {
+        for (int dx = -STORAGE_SCAN_HORIZONTAL; dx <= STORAGE_SCAN_HORIZONTAL; dx++) {
+            for (int dy = -STORAGE_SCAN_VERTICAL; dy <= STORAGE_SCAN_VERTICAL; dy++) {
+                for (int dz = -STORAGE_SCAN_HORIZONTAL; dz <= STORAGE_SCAN_HORIZONTAL; dz++) {
                     BlockPos pos = origin.offset(dx, dy, dz);
                     if (!mc.level.isLoaded(pos)) continue;
                     BlockState blockState = mc.level.getBlockState(pos);
                     if (!(blockState.getBlock() instanceof ChestBlock)) continue;
+                    if (blockState.getValue(ChestBlock.TYPE) == ChestType.SINGLE) continue; // doubles only
                     if (!(mc.level.getBlockEntity(pos) instanceof BaseContainerBlockEntity)) continue;
 
                     BlockPos canonical = canonicalChest(pos, blockState);
-                    if (canonical != null && seen.add(canonical)) {
-                        mem.chestMap.add(canonical);
-                    }
+                    if (canonical == null) continue;
+                    if (Math.abs(canonical.getX() - origin.getX()) > STORAGE_SCAN_HORIZONTAL
+                        || Math.abs(canonical.getY() - origin.getY()) > STORAGE_SCAN_VERTICAL
+                        || Math.abs(canonical.getZ() - origin.getZ()) > STORAGE_SCAN_HORIZONTAL) continue;
+
+                    BlockState canonicalState = mc.level.getBlockState(canonical);
+                    if (!(canonicalState.getBlock() instanceof ChestBlock)) continue;
+                    if (canonicalState.getValue(ChestBlock.TYPE) == ChestType.SINGLE) continue;
+
+                    if (seen.add(canonical)) mem.chestMap.add(canonical);
                 }
             }
         }
 
-        AutoSkidLog.log("[i] Карта хранилища построена: сундуков (даблов) найдено " + mem.chestMap.size() + " в радиусе " + r + ".");
-        if (mem.chestMap.isEmpty()) {
-            AutoSkidLog.log("[!] В радиусе " + r + " сундуков нет — увеличьте radius или подойдите к хранилищу.");
+        // Stable order: bottom rows first, then along the room. The bot always
+        // fills the same chests in the same sequence until one is remembered full.
+        mem.chestMap.sort(Comparator.<BlockPos>comparingInt(p -> p.getY())
+            .thenComparingInt(p -> p.getZ())
+            .thenComparingInt(p -> p.getX()));
+
+        mem.mapValid = mem.chestMap.size() == STORAGE_DOUBLES;
+
+        if (mem.mapValid) {
+            logThrottled("storage-valid", "[i] Стандартный склад распознан: ровно "
+                + STORAGE_DOUBLES + " даблов вокруг /home.", 60_000L);
+            DiagLog.log("[map] valid doubles=" + STORAGE_DOUBLES + " origin=" + format(origin) + " pos=" + posStr() + ".");
+        } else {
+            logThrottled("storage-invalid-" + mem.chestMap.size(), "[!] Стандартный склад не распознан: найдено "
+                + mem.chestMap.size() + " даблов вместо " + STORAGE_DOUBLES
+                + " вокруг /home. Работаю только с 18 даблами — жду правильный склад.", 10_000L);
+            DiagLog.log("[map] invalid doubles=" + mem.chestMap.size() + " expected=" + STORAGE_DOUBLES
+                + " origin=" + format(origin) + " pos=" + posStr() + ".");
         }
+        return mem.mapValid;
     }
 
     private BlockPos canonicalChest(BlockPos pos, BlockState blockState) {
@@ -658,115 +689,6 @@ public class AutoSkidModule extends Module {
     }
 
     // ------------------------------------------------------------------
-    // Walking to a far chest (Baritone #goto). Only used when nothing is in reach.
-    // ------------------------------------------------------------------
-
-    private void startWalk(BlockPos pos) {
-        target = pos.immutable();
-        state = State.WALK;
-        walkTicks = 0;
-        walkStuckChecks = 0;
-        walkLastPos = mc.player.position();
-        logThrottled("walk", "[x] Сундук не в радиусе — иду к нему (Baritone #goto): (" + format(pos) + "), дистанция ~"
-            + Math.round(Math.sqrt(distanceSqToChest(pos))) + "м, позиция " + posStr() + ".", 5000L);
-        sendChat("#goto " + pos.getX() + " " + pos.getY() + " " + pos.getZ());
-        DiagLog.log("[walk] #goto " + format(pos) + " dist~"
-            + Math.round(Math.sqrt(distanceSqToChest(pos))) + "м pos=" + posStr() + ".");
-    }
-
-    private void tickWalk() {
-        if (mc.player == null || mc.level == null) return;
-
-        walkTicks++;
-
-        if (isChestOpen()) {
-            // Something opened a menu while we were walking: stop moving first.
-            sendChat("#stop");
-            state = State.CLOSE;
-            closeTicks = 0;
-            return;
-        }
-
-        BlockPos pos = target;
-        if (pos == null) {
-            enterSearch();
-            return;
-        }
-
-        if (isReachable(pos)) {
-            // Stop Baritone so it cannot drag us away while looting.
-            sendChat("#stop");
-            mem.walkFailures.remove(pos);
-
-            BlockState blockState = mc.level.getBlockState(pos);
-            if (!(blockState.getBlock() instanceof ChestBlock)) {
-                mem.chestMap.remove(pos);
-                enterSearch();
-                return;
-            }
-
-            Container chest = getChestInventory(pos, blockState);
-            if (chest == null) {
-                skipForThisCycle(pos, "нет доступа к содержимому");
-                enterSearch();
-                return;
-            }
-
-            ChestVerdict verdict = judgeChest(chest);
-            if (verdict != ChestVerdict.ACCEPTS) {
-                if (verdict == ChestVerdict.TRULY_FULL) markFull(pos);
-                else skipForThisCycle(pos, "есть место, но не под мои предметы");
-                enterSearch();
-                return;
-            }
-
-            AutoSkidLog.log("[x] Нашел! (" + format(pos) + ")");
-            openChest(pos);
-            state = State.WAIT_OPEN;
-            openTicks = 0;
-            return;
-        }
-
-        if (walkTicks % 100 == 0) {
-            Vec3 now = mc.player.position();
-            if (walkLastPos != null && now.distanceToSqr(walkLastPos) < 1.0) walkStuckChecks++;
-            else walkStuckChecks = 0;
-            walkLastPos = now;
-        }
-
-        if (walkTicks > WALK_TIMEOUT_TICKS || walkStuckChecks >= WALK_STUCK_CHECKS) {
-            failWalk();
-        }
-    }
-
-    private void failWalk() {
-        BlockPos pos = target;
-        sendChat("#stop");
-        target = null;
-
-        if (pos != null) {
-            int fails = mem.walkFailures.merge(pos, 1, Integer::sum);
-            if (fails >= MAX_WALK_FAILURES) {
-                mem.walkFailures.remove(pos);
-                mem.badChests.add(pos);
-                AutoSkidLog.log("[!] Не смог дойти до сундука " + fails + " раза — больше не пытаюсь (до сброса памяти): (" + format(pos) + ")."
-                    + " ticks=" + walkTicks + " stuckChecks=" + walkStuckChecks + " pos=" + posStr() + ".");
-            } else {
-                skipForThisCycle(pos, "не дошёл за отведённое время");
-            }
-        }
-
-        enterSearch();
-    }
-
-    private void stopWalking() {
-        if (state == State.WALK) sendChat("#stop");
-        walkTicks = 0;
-        walkStuckChecks = 0;
-        walkLastPos = null;
-    }
-
-    // ------------------------------------------------------------------
     // Deposit
     // ------------------------------------------------------------------
 
@@ -801,7 +723,7 @@ public class AutoSkidModule extends Module {
         }
 
         state = State.MOVE;
-        moveTicks = delay.get();
+        moveTicks = CLICK_DELAY_TICKS;
         pendingClickSlot = -1;
         pendingWaitCount = 0;
         slotScanStart = 0;
@@ -822,7 +744,7 @@ public class AutoSkidModule extends Module {
         }
 
         if (--moveTicks > 0) return;
-        moveTicks = delay.get();
+        moveTicks = CLICK_DELAY_TICKS;
 
         if (!(mc.player.containerMenu instanceof ChestMenu chestMenu)) {
             closeAndSearch();
@@ -838,7 +760,7 @@ public class AutoSkidModule extends Module {
                 pendingClickSlot = -1;
                 pendingWaitCount = 0;
             } else if (++pendingWaitCount < 20) {
-                // Give slow servers ~4 seconds (20 * click-delay) to update the inventory.
+                // Give slow servers ~4 seconds (20 * CLICK_DELAY_TICKS) to update the inventory.
                 return;
             } else {
                 // Click had no effect: rotate the scan start so one stubborn
@@ -1013,44 +935,56 @@ public class AutoSkidModule extends Module {
 
     /**
      * No usable chest left in this attempt. Logs exactly why once, then backs off
-     * (exponentially). The storage map stays in memory on purpose: it is needed to
-     * walk back to the chests after mining far away.
+     * (exponentially). Only a map with exactly 18 doubles is ever used; every new
+     * /home teleport rebuilds and revalidates it.
      */
     private void diagnoseAndFail(int reachable) {
         int mapSize = mem.chestMap.size();
         int full = 0;
-        int bad = 0;
         for (BlockPos pos : mem.chestMap) {
             if (mem.fullChests.contains(pos)) full++;
-            if (mem.badChests.contains(pos)) bad++;
         }
 
         String reason;
-        if (mapSize == 0) {
-            reason = "карта пуста (в радиусе " + radius.get() + " сундуков нет)";
+        boolean lostStorage = !mem.mapValid || mapSize != STORAGE_DOUBLES || reachable == 0;
+        if (!mem.mapValid || mapSize != STORAGE_DOUBLES) {
+            reason = "стандартный склад не распознан: " + mapSize + " даблов вместо " + STORAGE_DOUBLES
+                + " вокруг /home (сканирую " + STORAGE_SCAN_HORIZONTAL + " блоков по горизонтали, "
+                + STORAGE_SCAN_VERTICAL + " по вертикали)";
         } else if (full >= mapSize) {
-            reason = "все сундуки в памяти забиты (" + full + "/" + mapSize + ") — почистите память или добавьте сундуки";
+            reason = "все 18 сундуков в памяти забиты (" + full + "/" + mapSize + ") — почистите память";
         } else if (reachable == 0) {
-            reason = "ни один сундук из карты не в радиусе досягаемости (карта " + mapSize
-                + (returnToChest.get() ? ", не смог дойти" : ", включите return-to-chest") + ")";
+            reason = "ни один из 18 сундуков не в досягаемости — /home должен телепортировать в центр склада";
         } else {
-            reason = "нет подходящего сундука (карта " + mapSize + ", забито " + full
-                + ", недоступно " + bad + ", достижимо " + reachable + ")";
+            reason = "нет подходящего сундука (склад " + mapSize + ", забито " + full
+                + ", достижимо " + reachable + ")";
         }
 
         AutoSkidLog.log("[!] Не нашел куда сложить: " + reason + ". Осталось предметов: " + depositableTotal()
             + ". Позиция: " + posStr() + ".");
 
+        // Not at the standard storage (or no chest is reachable): do not sit at
+        // the mining spot until the 5-minute episode timeout. Start the next
+        // attempt from Command Before again so /home can teleport us back.
+        if (lostStorage) {
+            episode = false;
+            episodeTicks = 0;
+            settlingAfterCommand = false;
+            settleStartPos = null;
+            settleTicks = 0;
+        }
+
         if (!hasItemsToDeposit()) {
             finishSuccess();
             return;
         }
-        startBackoff(false);
+        depositPending = true;
+        startBackoff(lostStorage);
     }
 
     private void startBackoff(boolean longBackoff) {
         failStreak = Math.min(failStreak + 1, 5);
-        int base = Math.max(cooldown.get(), 40);
+        int base = COOLDOWN_TICKS;
         int ticks = longBackoff ? 600 : Math.min(base * (1 << (failStreak - 1)), 600);
 
         state = State.COOLDOWN;
@@ -1060,13 +994,9 @@ public class AutoSkidModule extends Module {
         pendingClickSlot = -1;
         pendingWaitCount = 0;
         moveTicks = 0;
-        walkTicks = 0;
-        walkStuckChecks = 0;
-        walkLastPos = null;
     }
 
     private void finishSuccess() {
-        stopWalking();
         closeChestQuiet();
         AutoSkidLog.log("[x] Инвентарь пуст!");
         AutoSkidLog.log("[diag] Выгрузка завершена: kept-предметов осталось " + keptTotal() + ", позиция " + posStr() + ".");
@@ -1080,8 +1010,9 @@ public class AutoSkidModule extends Module {
         scheduleOptionalCommandOrChat(commandAfterSkid.get());
 
         endEpisode();
+        depositPending = false;
         state = State.COOLDOWN;
-        timer = cooldown.get();
+        timer = COOLDOWN_TICKS;
         target = null;
         cycleSkipped.clear();
         pendingClickSlot = -1;
@@ -1106,15 +1037,13 @@ public class AutoSkidModule extends Module {
         slotScanStart = 0;
         lastDepositTotal = 0;
         clicksWithoutProgress = 0;
-        walkTicks = 0;
-        walkStuckChecks = 0;
-        walkLastPos = null;
         cycleSkipped.clear();
         pendingOptionalCommand = null;
         pendingOptionalTimer = 0;
         episode = false;
         episodeTicks = 0;
         failStreak = 0;
+        depositPending = false;
         settlingAfterCommand = false;
         settleStartPos = null;
         settleTicks = 0;
@@ -1228,10 +1157,7 @@ public class AutoSkidModule extends Module {
             + " after='" + commandAfter.get() + "'"
             + " afterSkid='" + commandAfterSkid.get() + "'"
             + " exc=" + exc
-            + " radius=" + radius.get()
-            + " clickDelay=" + delay.get()
-            + " cooldown=" + cooldown.get()
-            + " returnToChest=" + returnToChest.get();
+            + " storageDoubles=" + STORAGE_DOUBLES;
     }
 
     private int keptTotal() {
@@ -1256,16 +1182,20 @@ public class AutoSkidModule extends Module {
         return state;
     }
 
+    /** True while AutoSkid still owes a dump after a partial/failed attempt. */
+    public boolean isDepositPending() {
+        return depositPending;
+    }
+
     public String getHudState() {
         return switch (state) {
             case IDLE -> {
-                if (!isInventoryFull()) yield "IDLE";
+                if (!isInventoryFull() && !depositPending) yield "IDLE";
                 if (!isCommandAfterSkidSet()) yield "SET CMD";
-                if (hasItemsToDeposit()) yield "READY";
-                yield "NO ITEMS";
+                if (!hasItemsToDeposit()) yield "NO ITEMS";
+                yield depositPending ? "RETRY" : "READY";
             }
             case SEARCH -> "SEARCH";
-            case WALK -> "WALK";
             case WAIT_OPEN -> "OPEN";
             case CLOSE -> "CLOSE";
             case MOVE -> "MOVE";

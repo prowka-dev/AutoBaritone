@@ -13,12 +13,16 @@ import java.util.*;
 /**
  * AutoHeal:
  *  - when health falls to (or below) the configured hearts threshold, runs the
- *    heal command (by default /heal), retrying after "cooldown" seconds while
- *    health stays low in case the command did not take effect;
- *  - independently, runs the feed command (by default /feed) on a plain timer.
+ *    heal command (by default /heal), retrying every 10 seconds while health
+ *    stays low in case the command did not take effect;
+ *  - independently, runs the feed command (by default /feed) every 5 minutes.
  */
 public class AutoHealModule extends Module {
-    private static final int MIN_SEND_INTERVAL_TICKS = 20;
+    private static final int MIN_SEND_INTERVAL_TICKS = 20;  // never send more often than 1/s
+    private static final int HEAL_COOLDOWN_SECONDS = 10;    // fixed retry for a failed /heal
+    private static final int HEAL_COOLDOWN_TICKS = HEAL_COOLDOWN_SECONDS * 20;
+    private static final int FEED_INTERVAL_MINUTES = 5;     // fixed, no setting
+    private static final int FEED_INTERVAL_TICKS = FEED_INTERVAL_MINUTES * 60 * 20;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -39,37 +43,18 @@ public class AutoHealModule extends Module {
         .build()
     );
 
-    private final Setting<Integer> cooldown = sgGeneral.add(new IntSetting.Builder()
-        .name("cooldown")
-        .description("Секунды, через которые та же самая ситуация повторит heal-команду (если /heal не сработала). Минимум 1 секунда между любыми командами.")
-        .defaultValue(10)
-        .range(0, 120)
-        .sliderRange(0, 120)
-        .build()
-    );
-
     private final Setting<Boolean> feedEnabled = sgGeneral.add(new BoolSetting.Builder()
         .name("feed")
-        .description("Включён ли таймерный /feed по расписанию, независимо от HP.")
+        .description("Включён ли таймерный /feed по расписанию, независимо от HP. Интервал фиксированный — 5 минут.")
         .defaultValue(true)
         .build()
     );
 
     private final Setting<String> feedCommand = sgGeneral.add(new StringSetting.Builder()
         .name("feed-command")
-        .description("Команда по таймеру feed-interval-minutes. Слэш необязателен.")
+        .description("Команда по таймеру (каждые 5 минут). Слэш необязателен.")
         .defaultValue("/feed")
         .wide()
-        .visible(() -> feedEnabled.get())
-        .build()
-    );
-
-    private final Setting<Integer> feedIntervalMinutes = sgGeneral.add(new IntSetting.Builder()
-        .name("feed-interval-minutes")
-        .description("Как часто писать feed-команду просто так, в минутах (по умолчанию 5).")
-        .defaultValue(5)
-        .range(1, 60)
-        .sliderRange(1, 60)
         .visible(() -> feedEnabled.get())
         .build()
     );
@@ -89,9 +74,9 @@ public class AutoHealModule extends Module {
         feedTicksLeft = feedIntervalTicks();
         MainLog.log("[heal] AutoHeal активирован: healCommand='" + resolveHealCommand() + "'"
             + " hearts=" + hearts.get()
-            + " cooldown=" + cooldown.get() + "s"
+            + " cooldown=" + HEAL_COOLDOWN_SECONDS + "s (fixed)"
             + " feed=" + feedEnabled.get()
-            + (feedEnabled.get() ? " ('" + resolveFeedCommand() + "' каждые " + feedIntervalMinutes.get() + " мин)" : "")
+            + (feedEnabled.get() ? " ('" + resolveFeedCommand() + "' каждые " + FEED_INTERVAL_MINUTES + " мин)" : "")
             + ".");
     }
 
@@ -107,11 +92,11 @@ public class AutoHealModule extends Module {
     }
 
     private int feedIntervalTicks() {
-        return Math.max(MIN_SEND_INTERVAL_TICKS, feedIntervalMinutes.get() * 60 * 20);
+        return FEED_INTERVAL_TICKS;
     }
 
     private int cooldownTicks() {
-        return Math.max(MIN_SEND_INTERVAL_TICKS, cooldown.get() * 20);
+        return HEAL_COOLDOWN_TICKS;
     }
 
     @EventHandler
@@ -175,7 +160,7 @@ public class AutoHealModule extends Module {
             feedTicksLeft = feedIntervalTicks();
             return;
         }
-        if (fire(cmd, "[feed] Таймер " + feedIntervalMinutes.get() + " мин")) {
+        if (fire(cmd, "[feed] Таймер " + FEED_INTERVAL_MINUTES + " мин")) {
             feedTicksLeft = feedIntervalTicks();
         }
         // If fire() was blocked by the minimum interval, retry next tick.

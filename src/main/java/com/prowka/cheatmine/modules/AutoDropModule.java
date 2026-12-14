@@ -16,19 +16,14 @@ import net.minecraft.world.item.Item;
 import java.util.List;
 
 public class AutoDropModule extends Module {
+    private static final int DROP_DELAY_TICKS = 10; // fixed, same as Meteor Rejects' default
+
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
     private final Setting<List<Item>> exceptions = sgGeneral.add(new ItemListSetting.Builder()
         .name("exceptions")
-        .description("Items to KEEP / exceptions. Everything else in the inventory is dropped. Empty list = drop everything.")
+        .description("Items to KEEP / exceptions. Everything else in the inventory is dropped. Empty list = drop everything except AutoSkid's exceptions.")
         .defaultValue()
-        .build()
-    );
-
-    private final Setting<Boolean> keepAutoSkidItems = sgGeneral.add(new BoolSetting.Builder()
-        .name("keep-autoskid-items")
-        .description("Не дропать предметы из exceptions модуля AutoSkid. Свои exceptions AutoDrop при этом работают как обычно — списки складываются.")
-        .defaultValue(true)
         .build()
     );
 
@@ -39,19 +34,10 @@ public class AutoDropModule extends Module {
         .build()
     );
 
-    private final Setting<Integer> delay = sgGeneral.add(new IntSetting.Builder()
-        .name("delay")
-        .description("Delay in ticks between each drop check.")
-        .defaultValue(10)
-        .range(1, 40)
-        .sliderRange(1, 40)
-        .build()
-    );
-
     private int timer;
 
     public AutoDropModule() {
-        super(AutoBaritoneAddon.CATEGORY, "AutoDrop", "Drops everything from your inventory except the selected items.");
+        super(AutoBaritoneAddon.CATEGORY, "AutoDrop", "Drops everything from your inventory except your exceptions and the items kept by AutoSkid.");
     }
 
     @Override
@@ -80,14 +66,14 @@ public class AutoDropModule extends Module {
         // and never while AutoSkid is in the middle of a deposit episode.
         if (mc.player.containerMenu instanceof ChestMenu) return;
         AutoSkidModule skid = Modules.get().get(AutoSkidModule.class);
-        if (skid != null && skid.getState() != AutoSkidModule.State.IDLE) return;
+        if (skid != null && (skid.getState() != AutoSkidModule.State.IDLE || skid.isDepositPending())) return;
 
         if (timer > 0) {
             timer--;
             return;
         }
 
-        timer = delay.get();
+        timer = DROP_DELAY_TICKS;
         int startSlot = dropHotbar.get() ? 0 : 9;
 
         for (int i = startSlot; i < 36; i++) {
@@ -101,9 +87,9 @@ public class AutoDropModule extends Module {
         }
     }
 
-    /** Own exceptions first, then (optionally) the AutoSkid keep list as well. */
+    /** Own exceptions first, then always the AutoSkid keep list. */
     private boolean isKept(Item item, AutoSkidModule skid) {
         if (exceptions.get().contains(item)) return true;
-        return keepAutoSkidItems.get() && skid != null && skid.isKeptItem(item);
+        return skid != null && skid.isKeptItem(item);
     }
 }

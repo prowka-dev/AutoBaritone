@@ -14,13 +14,14 @@ import net.minecraft.world.item.ItemStack;
  * remaining durability falls to (or below) the configured percentage of the
  * item's maximum, it runs a command (by default /fix all).
  *
- * After sending, it waits "cooldown" seconds before it may fire again for the
+ * After sending, it waits a fixed 10 seconds before it may fire again for the
  * same damaged item: if the server-side fix worked, the damage value syncs back
  * and the condition clears; if it did not (no permission, server cooldown),
- * repeating every few seconds is safe instead of spamming every tick.
+ * repeating every 10 seconds is safe instead of spamming every tick.
  */
 public class AutoFixModule extends Module {
-    private static final int MIN_SEND_INTERVAL_TICKS = 20;
+    private static final int FIX_COOLDOWN_SECONDS = 10;     // fixed: no setting, prevents command-spam kicks
+    private static final int FIX_COOLDOWN_TICKS = FIX_COOLDOWN_SECONDS * 20;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -41,15 +42,6 @@ public class AutoFixModule extends Module {
         .build()
     );
 
-    private final Setting<Integer> cooldown = sgGeneral.add(new IntSetting.Builder()
-        .name("cooldown")
-        .description("Секунды между повторными отправками, пока предмет всё ещё повреждён (если /fix не сработала). Минимум 1 секунда.")
-        .defaultValue(10)
-        .range(0, 120)
-        .sliderRange(0, 120)
-        .build()
-    );
-
     private int cooldownLeft;
 
     public AutoFixModule() {
@@ -60,7 +52,7 @@ public class AutoFixModule extends Module {
     public void onActivate() {
         cooldownLeft = 0;
         MainLog.log("[fix] AutoFix активирован: command='" + resolveCommand() + "'"
-            + " threshold=" + threshold.get() + "% cooldown=" + cooldown.get() + "s.");
+            + " threshold=" + threshold.get() + "% cooldown=" + FIX_COOLDOWN_SECONDS + "s (fixed).");
     }
 
     @Override
@@ -104,7 +96,7 @@ public class AutoFixModule extends Module {
         if (cmd.isEmpty()) return;
 
         if (fire(cmd, "Прочность предмета в руке: " + Math.round(remainingPercent) + "% (" + remaining + "/" + maxDamage + ")")) {
-            cooldownLeft = Math.max(MIN_SEND_INTERVAL_TICKS, cooldown.get() * 20);
+            cooldownLeft = FIX_COOLDOWN_TICKS;
         }
     }
 
