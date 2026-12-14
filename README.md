@@ -13,7 +13,7 @@
 ### **⚙️ Доступные функции:**
 
 - `AutoSkid`
-- `AutoDrop`
+- `AutoDropItems`
 - `AutoRTP`
 - `AutoFix`
 - `AutoHeal`
@@ -48,7 +48,7 @@
 
 ---
 
-🚀 **Краткое описание `AutoDrop`:**
+🚀 **Краткое описание `AutoDropItems`:**
 
 - Если функция включена, то из инвентаря будет выплёвываться всё, кроме `Exceptions`.
 
