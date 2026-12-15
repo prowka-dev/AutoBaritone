@@ -1,5 +1,7 @@
 <div align="center">
 
+`Recode soon...`
+
 # ⚡ AutoBaritone
 
 **Бесплатный аддон для Meteor Client, автоматизирующий майнинг через Baritone на сервере `mc.cheatmine.net`.**
